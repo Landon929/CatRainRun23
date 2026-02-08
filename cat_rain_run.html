@@ -1,0 +1,2287 @@
+Conversation unstarred. None selected 
+
+
+
+
+
+
+
+
+
+
+Skip to content
+Using Gmail with screen readers
+
+Conversations
+15% of 100 GB used
+Terms · Privacy · Program Policies
+Last account activity: 0 minutes ago
+Open in 1 other location · Details
+family adeschenes@dedham.k12.ma.us
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Rain Run - Cat Edition (Key Quest)</title>
+  <style>
+    body { margin:0; background:#0b0f18; color:#e5e7eb; font-family: system-ui, -apple-system, Arial; }
+    .wrap { display:flex; flex-direction:column; align-items:center; gap:10px; padding:12px; }
+    canvas { background:#111827; border:1px solid #243047; border-radius:14px; }
+    .hud { display:flex; gap:16px; align-items:center; flex-wrap:wrap; justify-content:center; }
+    button { padding:8px 12px; border-radius:10px; border:1px solid #2b3447; background:#151c2a; color:#e5e7eb; cursor:pointer; }
+    button:hover { background:#1b2436; }
+    .hint { opacity:.85; font-size:14px; text-align:center; max-width:980px; }
+    .pill { padding:6px 10px; border-radius:999px; border:1px solid #2b3447; background:#101828; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hud">
+    <div class="pill"><b>Score:</b> <span id="score">0</span></div>
+    <div class="pill"><b>Coins:</b> <span id="coins">0</span></div>
+    <div class="pill"><b>Best:</b> <span id="best">0</span></div>
+    <div class="pill"><b>Lives:</b> <span id="lives">❤❤❤</span></div>
+    <div class="pill"><b>Key:</b> <span id="key"> </span></div>
+    <button id="restart">Restart</button>
+  </div>
+
+  <canvas id="game" width="980" height="600"></canvas>
+
+  <div class="hint">
+    Move: ← → (A/D) · Jump: ↑ / W / Space (double jump)<br/>
+    Umbrella blocks rain + water hazards (shots, hydrant, golden retriever spray) • Boots block puddles<br/>
+    Stomp pitbulls to stun them (and steal their 1/3 key fragment!)<br/>
+    Collect all fragments, then reach the shop door to open it and win.
+  </div>
+</div>
+
+<script>
+/* ===================== SETUP ===================== */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const scoreEl = document.getElementById("score");
+const coinsEl = document.getElementById("coins");
+const bestEl  = document.getElementById("best");
+const livesEl = document.getElementById("lives");
+const keyEl   = document.getElementById("key");
+const restartBtn = document.getElementById("restart");
+
+const W = canvas.width;
+const H = canvas.height;
+const groundY = H - 78;
+
+// Side-scrolling world
+const levelStartX = 0;
+const levelEndX = 5400;
+
+// Goal shop near end (world coords)
+const shop = { x: levelEndX - 380, y: H - 220, w: 210, h: 180 };
+
+const state = {
+  mode: "playing", // playing | game_over | win
+
+  score: 0,
+  coins: Number(localStorage.getItem("rainrun_coins") || 0),
+  best:  Number(localStorage.getItem("rainrun_best") || 0),
+
+  lastTime: 0,
+  timeSec: 0,
+
+  cameraX: 0,
+
+  // rain
+  spawnTimer: 0,
+  spawnEvery: 520,
+  fallSpeed: 360,
+
+  drops: [],
+  puddles: [],
+  items: [],
+
+  // pitbull water-gun hazards
+  shooters: [],
+  steps: [],
+  shots: [],
+
+  // dalmatian + hydrant
+  dalmatian: null,
+  hydrantShots: [],
+
+  // golden retriever shaker hazard
+  retrievers: [],
+  retrieverSpray: [],
+
+  // splashes + effects
+  splashes: [],
+  effects: [],
+
+  // power-ups
+  umbrellaUntil: 0,
+  bootsUntil: 0,
+
+  // key quest
+  totalKeyPieces: 3,
+  keyPiecesCollected: 0, // 0..3
+
+  // shop door animation
+  doorOpen: 0, // 0 closed -> 1 open
+  winTextPulse: 0,
+
+  player: {
+    x: 120,
+    y: groundY,
+    w: 64,
+    h: 52,
+    vx: 0,
+    vy: 0,
+    prevY: groundY,
+    damage: 0,
+    invuln: 0,
+    jumpsUsed: 0,
+    maxJumps: 2
+  },
+
+  keys: { left:false, right:false },
+
+  clouds: [
+    { x: 120, y: 70, w: 200, h: 56, s: 14 },
+    { x: 420, y: 50, w: 260, h: 66, s: 20 },
+    { x: 780, y: 82, w: 220, h: 60, s: 12 },
+    { x: 1050, y: 58, w: 240, h: 64, s: 17 }
+  ]
+};
+
+scoreEl.textContent = "0";
+coinsEl.textContent = state.coins;
+bestEl.textContent  = state.best;
+setLivesUI();
+setKeyUI();
+
+/* ===================== HELPERS ===================== */
+function clamp(v,min,max){ return Math.max(min, Math.min(max, v)); }
+
+function rectsOverlap(a,b){
+  return a.x < b.x + b.w &&
+         a.x + a.w > b.x &&
+         a.y < b.y + b.h &&
+         a.y + a.h > b.y;
+}
+
+function roundRectPath(x,y,w,h,r){
+  const rr = Math.min(r, w/2, h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+rr,y);
+  ctx.arcTo(x+w,y, x+w,y+h, rr);
+  ctx.arcTo(x+w,y+h, x,y+h, rr);
+  ctx.arcTo(x,y+h, x,y, rr);
+  ctx.arcTo(x,y, x+w,y, rr);
+  ctx.closePath();
+}
+
+function screenX(worldX){ return worldX - state.cameraX; }
+
+function nowSec(){ return state.timeSec; }
+function hasUmbrella(){ return nowSec() < state.umbrellaUntil; }
+function hasBoots(){ return nowSec() < state.bootsUntil; }
+function remainingUmbrella(){ return Math.max(0, state.umbrellaUntil - nowSec()); }
+function remainingBoots(){ return Math.max(0, state.bootsUntil - nowSec()); }
+
+function effectVisible(remaining, t){
+  if (remaining <= 0) return false;
+  if (remaining > 3) return true;
+  return (Math.floor(t * 8) % 2) === 0;
+}
+
+function livesRemaining(){
+  return Math.max(0, 3 - state.player.damage);
+}
+
+function setLivesUI(){
+  const lives = livesRemaining();
+  livesEl.textContent = "❤".repeat(lives) + "♡".repeat(3 - lives);
+}
+
+function setKeyUI(){
+  // We draw the key icon on the canvas HUD now, so the HTML text can be blank.
+  // Keep a tiny textual fallback for accessibility:
+  const filled = state.keyPiecesCollected;
+  keyEl.textContent = `(${filled}/3)`;
+}
+
+function playerRectWorld(){
+  return {
+    x: state.player.x - (state.player.w * 0.42),
+    y: state.player.y - (state.player.h * 0.65),
+    w: state.player.w * 0.84,
+    h: state.player.h * 0.80
+  };
+}
+
+/* ===================== SPLASH SYSTEM ===================== */
+function spawnSplash(x, y, size=1){
+  state.splashes.push({
+    x, y,
+    t: 0,
+    dur: 0.45 + Math.random()*0.15,
+    size: size * (0.9 + Math.random()*0.3),
+    a: 0.75
+  });
+
+  for (let i = 0; i < 4; i++) {
+    const ang = (-Math.PI/2) + (Math.random()*Math.PI) - Math.PI/2;
+    const sp = 70 + Math.random()*90;
+    state.splashes.push({
+      x, y,
+      t: 0,
+      dur: 0.25 + Math.random()*0.15,
+      size: 0.45 * size,
+      a: 0.55,
+      vx: Math.cos(ang)*sp,
+      vy: Math.sin(ang)*sp - 40,
+      particle: true
+    });
+  }
+}
+
+function updateSplashes(dt){
+  for (const s of state.splashes) {
+    s.t += dt;
+    if (s.particle) {
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 520 * dt;
+    }
+  }
+  state.splashes = state.splashes.filter(s => s.t < s.dur);
+}
+
+function drawSplashes(){
+  for (const s of state.splashes) {
+    const sx = screenX(s.x);
+    if (sx < -200 || sx > W + 200) continue;
+
+    const p = clamp(1 - (s.t / s.dur), 0, 1);
+    const alpha = (s.a ?? 0.7) * p;
+
+    if (s.particle) {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "#bfdbfe";
+      ctx.beginPath();
+      ctx.arc(sx, s.y, 2.2 * s.size, 0, Math.PI*2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      continue;
+    }
+
+    ctx.globalAlpha = alpha * 0.85;
+    ctx.fillStyle = "#93c5fd";
+    const w = 18 * s.size * (1 + (1-p)*0.6);
+    const h = 6  * s.size * (1 + (1-p)*0.3);
+    roundRectPath(sx - w/2, s.y - h/2, w, h, 10 * s.size);
+    ctx.fill();
+
+    ctx.globalAlpha = alpha * 0.55;
+    ctx.strokeStyle = "#e0f2fe";
+    ctx.lineWidth = 2.5 * s.size;
+    ctx.beginPath();
+    ctx.arc(sx - 6*s.size, s.y - 2*s.size, 10*s.size, Math.PI*0.10, Math.PI*0.45);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(sx + 2*s.size, s.y - 2*s.size, 10*s.size, Math.PI*0.55, Math.PI*0.90);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===================== RESET ===================== */
+function resetRound(){
+  state.mode = "playing";
+  state.drops = [];
+  state.spawnTimer = 0;
+  state.shots = [];
+  state.hydrantShots = [];
+  state.retrieverSpray = [];
+  state.effects = [];
+  state.splashes = [];
+
+  Object.assign(state.player, {
+    x: 120, y: groundY, prevY: groundY,
+    vx: 0, vy: 0,
+    damage: 0, invuln: 0, jumpsUsed: 0
+  });
+
+  state.cameraX = 0;
+  state.umbrellaUntil = 0;
+  state.bootsUntil = 0;
+
+  // reset key pieces
+  state.keyPiecesCollected = 0;
+  setKeyUI();
+
+  // door
+  state.doorOpen = 0;
+  state.winTextPulse = 0;
+
+  setLivesUI();
+
+  generatePuddlesForLevel();
+  generateItemsForLevel();
+  generateShootersForLevel();
+  generateStaircases();
+  generateDalmatianHydrant();
+  generateGoldenRetrievers();
+}
+
+function fullRestart(){
+  state.score = 0;
+  scoreEl.textContent = "0";
+  resetRound();
+}
+
+/* ===================== LEVEL: PUDDLES ===================== */
+function generatePuddlesForLevel(){
+  state.puddles = [];
+  let x = 320;
+  const end = shop.x - 420;
+
+  while (x < end) {
+    const w = 46 + Math.random() * 36;
+    const h = 16;
+    const y = groundY + 6;
+    state.puddles.push({ x, y, w, h });
+    x += 190 + Math.random() * 160;
+  }
+}
+
+/* ===================== LEVEL: POWER-UP ITEMS ===================== */
+function generateItemsForLevel(){
+  state.items = [];
+
+  const startX = 620;
+  const endX = shop.x - 850;
+
+  const minGap = 1100;
+  const maxGap = 1500;
+
+  let nextType = "umbrella";
+  let x = startX;
+
+  while (x < endX) {
+    state.items.push({
+      type: nextType,
+      x,
+      y: groundY - 110,
+      w: 44,
+      h: 58,
+      duration: 7,
+      collected: false
+    });
+
+    nextType = (nextType === "umbrella") ? "boots" : "umbrella";
+    x += minGap + Math.random() * (maxGap - minGap);
+  }
+}
+
+/* ===================== PITBULL SHOOTERS (MAIN PLATFORMS) ===================== */
+function generateShootersForLevel(){
+  // each shooter holds a specific key fragment index 0..2
+  state.shooters = [
+    { x: 1650, y: groundY - 210, w: 160, h: 16, lastShot: -999, interval: 1.25, stunUntil: 0, bonkUntil: 0, hasKeyPiece: true, keyIndex: 0 },
+    { x: 2900, y: groundY - 240, w: 180, h: 16, lastShot: -999, interval: 1.10, stunUntil: 0, bonkUntil: 0, hasKeyPiece: true, keyIndex: 1 },
+    { x: 4150, y: groundY - 220, w: 170, h: 16, lastShot: -999, interval: 1.20, stunUntil: 0, bonkUntil: 0, hasKeyPiece: true, keyIndex: 2 },
+  ];
+  state.totalKeyPieces = state.shooters.length;
+}
+
+function generateStaircases(){
+  state.steps = [];
+  for (const sh of state.shooters) {
+    const stepCount = 3;
+    const gap = 90;
+    const stepW = 90;
+    const stepH = 14;
+
+    for (let i = 0; i < stepCount; i++) {
+      const x = sh.x - (stepCount - i) * gap;
+      const y = (groundY - 60) - i * 42;
+      state.steps.push({ x, y, w: stepW, h: stepH });
+    }
+
+    state.steps.push({
+      x: sh.x - 70,
+      y: sh.y + 52,
+      w: 110,
+      h: 14
+    });
+  }
+}
+
+function shooterInRange(sh){
+  const sx = screenX(sh.x);
+  return sx > -240 && sx < W + 240;
+}
+
+function pitbullRectWorld(sh){
+  const bx = sh.x + sh.w*0.58;
+  const by = sh.y - 46;
+  return { x: bx - 34, y: by - 28, w: 58, h: 38 };
+}
+
+function spawnShotFrom(sh){
+  const muzzleX = sh.x + sh.w*0.70;
+  const muzzleY = sh.y - 34;
+
+  const targetX = state.player.x;
+  const targetY = state.player.y - 30;
+
+  let dx = targetX - muzzleX;
+  let dy = targetY - muzzleY;
+  dy = Math.max(dy, 80);
+
+  const len = Math.hypot(dx, dy) || 1;
+  dx /= len; dy /= len;
+
+  const speed = 520;
+
+  state.shots.push({
+    x: muzzleX,
+    y: muzzleY,
+    r: 5.5,
+    vx: dx * speed,
+    vy: dy * speed,
+    a: 0.75
+  });
+}
+
+/* ===================== DALMATIAN + HYDRANT ===================== */
+function generateDalmatianHydrant(){
+  const host = state.shooters[1];
+  const dogX = host.x + host.w*0.25;
+  const dogY = groundY + 22;
+
+  state.dalmatian = {
+    x: dogX,
+    y: dogY,
+    w: 102,
+    h: 54,
+    hydrantX: dogX + 128,
+    hydrantY: groundY + 22,
+
+    onUntil: 0,
+    warnUntil: 0,
+    nextOnAt: nowSec() + 2.5,
+
+    streamPhase: 0,
+    streamSplashTimer: 0
+  };
+}
+
+function computeHydrantStreamWorld(d){
+  const startX = d.hydrantX - 10;
+  const startY = groundY + 8;
+
+  const wob = Math.sin(d.streamPhase) * 4;
+  const midX = startX - 120;
+  const midY = startY - 10 + wob;
+  const endX = startX - 270;
+  const endY = startY + 16 + wob * 0.3;
+
+  return { startX, startY, midX, midY, endX, endY };
+}
+
+function spawnHydrantShot(d){
+  const startX = d.hydrantX + 8;
+  const startY = groundY + 14;
+
+  const speed = 700;
+  const vy = (Math.random() * 2 - 1) * speed * 0.05;
+
+  state.hydrantShots.push({
+    x: startX,
+    y: startY + (Math.random()*10 - 5),
+    r: 4.6,
+    vx: -speed * (0.85 + Math.random()*0.18),
+    vy,
+    a: 0.75
+  });
+}
+
+function handleHydrantDropletImpacts(){
+  const toRemove = new Set();
+
+  for (let i = 0; i < state.hydrantShots.length; i++) {
+    const s = state.hydrantShots[i];
+
+    if (s.y >= groundY + 18) {
+      spawnSplash(s.x, groundY + 34, 0.75);
+      toRemove.add(i);
+      continue;
+    }
+
+    const platforms = [...state.steps, ...state.shooters];
+    for (const p of platforms) {
+      const withinX = (s.x >= p.x && s.x <= p.x + p.w);
+      const nearTop = (s.y >= p.y - 6 && s.y <= p.y + 8);
+      if (withinX && nearTop) {
+        spawnSplash(s.x, p.y, 0.6);
+        toRemove.add(i);
+        break;
+      }
+    }
+  }
+
+  if (toRemove.size > 0) {
+    state.hydrantShots = state.hydrantShots.filter((_, idx) => !toRemove.has(idx));
+  }
+}
+
+function updateHydrant(dt){
+  const d = state.dalmatian;
+  if (!d) return;
+
+  const hxScreen = screenX(d.hydrantX);
+  const activeZone = (hxScreen > -260 && hxScreen < W + 260);
+  if (!activeZone) return;
+
+  if (nowSec() >= d.nextOnAt - 0.5 && nowSec() < d.nextOnAt && d.warnUntil < nowSec()) {
+    d.warnUntil = d.nextOnAt;
+  }
+
+  if (nowSec() >= d.nextOnAt && nowSec() >= d.onUntil) {
+    d.warnUntil = 0;
+    d.onUntil = nowSec() + 2.2;
+  }
+
+  if (d.onUntil > 0 && nowSec() >= d.onUntil) {
+    d.onUntil = 0;
+    d.warnUntil = 0;
+    d.nextOnAt = nowSec() + 2.6 + Math.random()*0.4;
+  }
+
+  if (nowSec() < d.onUntil) {
+    const spawnRate = 18;
+    const prob = spawnRate * dt;
+    if (Math.random() < prob) spawnHydrantShot(d);
+    if (Math.random() < prob) spawnHydrantShot(d);
+  }
+
+  d.streamPhase += dt * 8;
+
+  if (nowSec() < d.onUntil) {
+    d.streamSplashTimer += dt;
+    if (d.streamSplashTimer >= 0.07) {
+      d.streamSplashTimer = 0;
+      const stream = computeHydrantStreamWorld(d);
+      spawnSplash(stream.endX, stream.endY + 18, 1.0);
+    }
+  } else {
+    d.streamSplashTimer = 0;
+  }
+
+  for (const s of state.hydrantShots) {
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+  }
+
+  handleHydrantDropletImpacts();
+
+  state.hydrantShots = state.hydrantShots.filter(s =>
+    s.x > levelStartX - 200 &&
+    s.x < levelEndX + 200 &&
+    s.y < H + 120 &&
+    s.y > -120
+  );
+}
+
+/* ===================== GOLDEN RETRIEVER SHAKER ===================== */
+function generateGoldenRetrievers(){
+  // Place them so they are hazards but not right on top of other key zones
+  state.retrievers = [
+    { x: 1200, y: groundY + 22, w: 118, h: 52, phase: 0, nextShakeAt: 2.0, shakeUntil: 0 },
+    { x: 2350, y: groundY + 22, w: 118, h: 52, phase: 1.7, nextShakeAt: 4.0, shakeUntil: 0 },
+    { x: 3550, y: groundY + 22, w: 118, h: 52, phase: 3.1, nextShakeAt: 3.0, shakeUntil: 0 },
+  ];
+  state.retrieverSpray = [];
+}
+
+function spawnRetrieverSpray(r){
+  // Spray outward/upward from the dog (like shaking water off fur)
+  const originX = r.x + r.w*0.50;
+  const originY = groundY - 12;
+
+  const count = 10 + Math.floor(Math.random()*6);
+  for (let i = 0; i < count; i++) {
+    const ang = (-Math.PI/2) + (Math.random()*Math.PI); // upward fan
+    const sp = 220 + Math.random()*240;
+    state.retrieverSpray.push({
+      x: originX + (Math.random()*14 - 7),
+      y: originY + (Math.random()*10 - 5),
+      r: 4.2 - Math.random()*1.2,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp,
+      a: 0.75
+    });
+  }
+}
+
+function updateRetrievers(dt){
+  for (const r of state.retrievers) {
+    const sx = screenX(r.x);
+    const inView = (sx > -320 && sx < W + 320);
+
+    r.phase += dt * 5;
+
+    // Only schedule shakes when in view, so they "feel" relevant
+    if (inView) {
+      if (nowSec() >= r.nextShakeAt && nowSec() >= r.shakeUntil) {
+        r.shakeUntil = nowSec() + 1.4; // shake duration
+      }
+      if (nowSec() < r.shakeUntil) {
+        // spray continuously while shaking
+        const rate = 10; // bursts per second
+        if (Math.random() < rate * dt) {
+          spawnRetrieverSpray(r);
+          // little splashes on ground too
+          spawnSplash(r.x + r.w*0.50, groundY + 34, 0.9);
+        }
+      }
+      if (r.shakeUntil > 0 && nowSec() >= r.shakeUntil) {
+        r.shakeUntil = 0;
+        r.nextShakeAt = nowSec() + 2.4 + Math.random()*1.2;
+      }
+    }
+  }
+
+  // move spray particles
+  for (const p of state.retrieverSpray) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 700 * dt; // gravity
+  }
+
+  // remove offscreen / hit ground -> splash
+  const keep = [];
+  for (const p of state.retrieverSpray) {
+    if (p.y >= groundY + 18) {
+      spawnSplash(p.x, groundY + 34, 0.75);
+      continue;
+    }
+    if (p.x < levelStartX - 220 || p.x > levelEndX + 220 || p.y < -200 || p.y > H + 200) continue;
+    keep.push(p);
+  }
+  state.retrieverSpray = keep;
+}
+
+/* ===================== RAIN ===================== */
+function spawnDrop(){
+  const w = 8 + Math.random() * 6;
+  const h = 20 + Math.random() * 22;
+  const x = state.cameraX + Math.random() * (W - w);
+  state.drops.push({ x, y: -h, w, h, a: 0.35 + Math.random() * 0.45 });
+}
+
+function drawRaindropScreen(dx, d){
+  const cx = dx + d.w/2;
+  ctx.beginPath();
+  ctx.moveTo(cx, d.y);
+  ctx.quadraticCurveTo(dx + d.w, d.y + d.h*0.48, cx, d.y + d.h);
+  ctx.quadraticCurveTo(dx, d.y + d.h*0.48, cx, d.y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/* ===================== DRAW: BACKGROUND ===================== */
+function drawSky(){
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#0b1630");
+  grad.addColorStop(0.35, "#0f2a4b");
+  grad.addColorStop(1, "#101624");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawCloudShape(x, y, w, h){
+  ctx.beginPath();
+  ctx.ellipse(x + w*0.28, y + h*0.55, w*0.22, h*0.30, 0, 0, Math.PI*2);
+  ctx.ellipse(x + w*0.48, y + h*0.42, w*0.28, h*0.40, 0, 0, Math.PI*2);
+  ctx.ellipse(x + w*0.70, y + h*0.55, w*0.22, h*0.30, 0, 0, Math.PI*2);
+  roundRectPath(x + w*0.20, y + h*0.52, w*0.62, h*0.30, 18);
+}
+
+function drawClouds(t){
+  for (const c of state.clouds) {
+    const baseX = (c.x - state.cameraX * 0.18);
+    let x = ((baseX % (W + 420)) + (W + 420)) % (W + 420) - 220;
+    const bob = Math.sin(t * 0.7 + c.s) * 2.0;
+
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "#ffffff";
+    drawCloudShape(x, c.y + bob, c.w, c.h);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.06;
+    ctx.fillStyle = "#fbbf24";
+    drawCloudShape(x + 10, c.y + bob + 6, c.w * 0.9, c.h * 0.85);
+    ctx.fill();
+
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawGround(){
+  const dirtGrad = ctx.createLinearGradient(0, groundY + 30, 0, H);
+  dirtGrad.addColorStop(0, "#2b1f1f");
+  dirtGrad.addColorStop(1, "#1a1313");
+  ctx.fillStyle = dirtGrad;
+  ctx.fillRect(0, groundY + 26, W, H - (groundY + 26));
+
+  const grassGrad = ctx.createLinearGradient(0, groundY + 10, 0, groundY + 40);
+  grassGrad.addColorStop(0, "#1f8a4c");
+  grassGrad.addColorStop(1, "#0f5f33");
+  ctx.fillStyle = grassGrad;
+  roundRectPath(0, groundY + 10, W, 28, 14);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.35;
+  ctx.strokeStyle = "#9ca3af";
+  ctx.beginPath();
+  ctx.moveTo(0, groundY + 38);
+  ctx.lineTo(W, groundY + 38);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+/* ===================== KEY FRAGMENTS: DRAW ===================== */
+function drawKeyFragmentScreen(x, y, scale, fragIndex, glow=true){
+  // A fragment is 1/3 of a key: head / shaft / teeth
+  const s = scale;
+  const headR = 7 * s;
+  const shaftW = 18 * s;
+  const shaftH = 6 * s;
+  const teethW = 10 * s;
+  const teethH = 10 * s;
+
+  if (glow) {
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "#fbbf24";
+    roundRectPath(x - 22*s, y - 18*s, 44*s, 36*s, 12*s);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.fillStyle = "#fbbf24";
+
+  if (fragIndex === 0) {
+    // head fragment
+    ctx.beginPath();
+    ctx.arc(x - 6*s, y, headR, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = "#111827";
+    ctx.beginPath();
+    ctx.arc(x - 6*s, y, 2.6*s, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+  } else if (fragIndex === 1) {
+    // middle shaft fragment
+    roundRectPath(x - shaftW/2, y - shaftH/2, shaftW, shaftH, 4*s);
+    ctx.fill();
+
+  } else {
+    // teeth fragment
+    roundRectPath(x - 6*s, y - 6*s, teethW, teethH, 3*s);
+    ctx.fill();
+    ctx.fillStyle = "#fbbf24";
+    roundRectPath(x + 4*s, y - 6*s, teethW*0.75, teethH*0.75, 3*s);
+    ctx.fill();
+  }
+}
+
+function drawKeyHUD(){
+  // Draw a single key outline in the top-left and fill 3 segments based on collected.
+  const filled = state.keyPiecesCollected;
+
+  const x = 270; // near the HUD area
+  const y = 18;
+
+  const scale = 1.0;
+
+  // outline glow
+  ctx.globalAlpha = 0.12;
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(x - 10, y - 8, 150, 34, 14);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Draw key "base" (outline)
+  // Key head
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle = "#fbbf24";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(x + 16, y + 9, 11, 0, Math.PI*2);
+  ctx.stroke();
+
+  // Shaft outline
+  roundRectPath(x + 30, y + 6, 74, 8, 4);
+  ctx.stroke();
+
+  // Teeth outline
+  roundRectPath(x + 104, y + 6, 14, 12, 4);
+  ctx.stroke();
+  roundRectPath(x + 120, y + 6, 12, 10, 4);
+  ctx.stroke();
+
+  // Fill segments (1/3 each)
+  ctx.fillStyle = "#fbbf24";
+  if (filled >= 1) {
+    // head fill
+    ctx.beginPath();
+    ctx.arc(x + 16, y + 9, 9, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = "#111827";
+    ctx.beginPath();
+    ctx.arc(x + 16, y + 9, 3, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#fbbf24";
+  }
+
+  if (filled >= 2) {
+    // shaft fill
+    roundRectPath(x + 32, y + 8, 70, 4, 3);
+    ctx.fill();
+  }
+
+  if (filled >= 3) {
+    // teeth fill
+    roundRectPath(x + 106, y + 8, 10, 8, 3);
+    ctx.fill();
+    roundRectPath(x + 121, y + 8, 8, 6, 3);
+    ctx.fill();
+  }
+
+  // tiny label
+  ctx.fillStyle = "#e5e7eb";
+  ctx.font = "12px system-ui";
+  ctx.textAlign = "left";
+  ctx.globalAlpha = 0.9;
+  ctx.fillText("Key", x + 140, y + 14);
+  ctx.globalAlpha = 1;
+
+  ctx.lineWidth = 1;
+}
+
+/* ===================== DRAW: SHOP ===================== */
+function shopUnlocked(){
+  return state.keyPiecesCollected >= state.totalKeyPieces;
+}
+
+function drawShop(){
+  const sx = screenX(shop.x);
+  if (sx > W + 260 || sx + shop.w < -260) return;
+
+  // shadow
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = "#000";
+  roundRectPath(sx + 6, shop.y + shop.h - 10, shop.w - 12, 16, 10);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // body
+  const bodyGrad = ctx.createLinearGradient(sx, shop.y, sx, shop.y + shop.h);
+  bodyGrad.addColorStop(0, "#4a2f2f");
+  bodyGrad.addColorStop(1, "#2b1f1f");
+  ctx.fillStyle = bodyGrad;
+  roundRectPath(sx, shop.y, shop.w, shop.h, 12);
+  ctx.fill();
+
+  // roof
+  ctx.fillStyle = "#1f1414";
+  ctx.beginPath();
+  ctx.moveTo(sx - 14, shop.y + 6);
+  ctx.lineTo(sx + shop.w/2, shop.y - 48);
+  ctx.lineTo(sx + shop.w + 14, shop.y + 6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = "#fbbf24";
+  ctx.beginPath();
+  ctx.moveTo(sx + 12, shop.y + 6);
+  ctx.lineTo(sx + shop.w/2, shop.y - 34);
+  ctx.lineTo(sx + shop.w - 12, shop.y + 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // awning
+  const ay = shop.y + 28;
+  roundRectPath(sx + 10, ay, shop.w - 20, 34, 12);
+  ctx.fillStyle = "#0b0f18";
+  ctx.fill();
+
+  for (let i = 0; i < 10; i++) {
+    ctx.fillStyle = (i % 2 === 0) ? "#ef4444" : "#f8fafc";
+    const w = (shop.w - 20) / 10;
+    roundRectPath(sx + 10 + i*w, ay, w, 34, 8);
+    ctx.fill();
+  }
+
+  // sign
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(sx + 34, shop.y - 30, shop.w - 68, 28, 10);
+  ctx.fill();
+  ctx.fillStyle = "#111";
+  ctx.font = "900 14px system-ui";
+  ctx.textAlign = "center";
+  ctx.fillText("SHOP", sx + shop.w/2, shop.y - 11);
+
+  // window
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = "#60a5fa";
+  roundRectPath(sx + 26, shop.y + 82, 80, 54, 12);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // door (animated open)
+  const doorX = sx + shop.w - 92;
+  const doorY = shop.y + 78;
+  const doorW = 58;
+  const doorH = shop.h - 96;
+
+  const unlocked = shopUnlocked();
+
+  // door frame
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = "#000";
+  roundRectPath(doorX - 2, doorY - 2, doorW + 4, doorH + 4, 12);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // door open amount
+  const open = state.doorOpen; // 0..1
+  const hingeX = doorX;
+  const angle = -open * (Math.PI * 0.45);
+
+  // Draw door as a rotated rectangle around hinge
+  ctx.save();
+  ctx.translate(hingeX, doorY + doorH/2);
+  ctx.rotate(angle);
+  ctx.translate(-hingeX, -(doorY + doorH/2));
+
+  const doorGrad = ctx.createLinearGradient(doorX, doorY, doorX, doorY + doorH);
+  doorGrad.addColorStop(0, "#1f2937");
+  doorGrad.addColorStop(1, "#0f172a");
+  ctx.fillStyle = doorGrad;
+  roundRectPath(doorX, doorY, doorW, doorH, 10);
+  ctx.fill();
+
+  // handle
+  ctx.fillStyle = unlocked ? "#fbbf24" : "#9ca3af";
+  ctx.beginPath();
+  ctx.arc(doorX + doorW*0.74, doorY + doorH*0.48, 3.5, 0, Math.PI*2);
+  ctx.fill();
+
+  // lock plaque on door
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = unlocked ? "#22c55e" : "#ef4444";
+  roundRectPath(doorX + 8, doorY + 10, doorW - 16, 18, 8);
+  ctx.fill();
+  ctx.fillStyle = "#111";
+  ctx.font = "900 11px system-ui";
+  ctx.textAlign = "center";
+  ctx.fillText(unlocked ? "UNLOCKED" : "LOCKED", doorX + doorW/2, doorY + 23);
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+
+  if (!unlocked) {
+    const bob = Math.sin(state.timeSec*3) * 3;
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "900 14px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("Find all key fragments!", sx + shop.w/2, shop.y + shop.h + 18 + bob);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function doorWorldRect(){
+  // Approximate door rect (closed position) for collision
+  return {
+    x: shop.x + shop.w - 92,
+    y: shop.y + 78,
+    w: 58,
+    h: shop.h - 96
+  };
+}
+
+/* ===================== DRAW: PUDDLES ===================== */
+function drawPuddles(){
+  for (const p of state.puddles) {
+    const px = screenX(p.x);
+    if (px > W + 140 || px + p.w < -140) continue;
+
+    ctx.globalAlpha = 0.96;
+    const waterGrad = ctx.createLinearGradient(px, p.y, px, p.y + p.h);
+    waterGrad.addColorStop(0, "#3b82f6");
+    waterGrad.addColorStop(1, "#1d4ed8");
+    ctx.fillStyle = waterGrad;
+    roundRectPath(px, p.y, p.w, p.h, 12);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "#0b0f18";
+    roundRectPath(px + 2, p.y + p.h - 3, p.w - 4, 4, 10);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "#ffffff";
+    roundRectPath(px + p.w*0.12, p.y + 3, p.w*0.45, 4, 10);
+    ctx.fill();
+
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===================== DRAW: ITEMS ===================== */
+function drawUmbrellaIcon(x, y, w, h){
+  ctx.fillStyle = "#1d4ed8";
+  ctx.beginPath();
+  ctx.moveTo(x + w*0.12, y + h*0.46);
+  ctx.quadraticCurveTo(x + w*0.50, y + h*0.10, x + w*0.88, y + h*0.46);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = "#fbbf24";
+  for (let i = 0; i < 3; i++) {
+    const sx = x + w*(0.30 + i*0.18);
+    ctx.beginPath();
+    ctx.moveTo(sx, y + h*0.46);
+    ctx.quadraticCurveTo(sx + w*0.06, y + h*0.26, sx + w*0.12, y + h*0.46);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.strokeStyle = "#fbbf24";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x + w*0.50, y + h*0.46);
+  ctx.lineTo(x + w*0.50, y + h*0.82);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(x + w*0.56, y + h*0.84, w*0.08, Math.PI, Math.PI*2);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
+function drawBootsIcon(x, y, w, h){
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(x + w*0.10, y + h*0.25, w*0.34, h*0.60, 8); ctx.fill();
+  roundRectPath(x + w*0.08, y + h*0.72, w*0.38, h*0.18, 10); ctx.fill();
+  roundRectPath(x + w*0.56, y + h*0.25, w*0.34, h*0.60, 8); ctx.fill();
+  roundRectPath(x + w*0.54, y + h*0.72, w*0.38, h*0.18, 10); ctx.fill();
+
+  ctx.globalAlpha = 0.30;
+  ctx.fillStyle = "#111";
+  roundRectPath(x + w*0.12, y + h*0.28, w*0.30, h*0.08, 6); ctx.fill();
+  roundRectPath(x + w*0.58, y + h*0.28, w*0.30, h*0.08, 6); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawItems(){
+  for (const it of state.items) {
+    if (it.collected) continue;
+    const sx = screenX(it.x);
+    if (sx > W + 140 || sx + it.w < -140) continue;
+
+    ctx.globalAlpha = 0.15;
+    ctx.fillStyle = "#fbbf24";
+    roundRectPath(sx - 8, it.y - 8, it.w + 16, it.h + 16, 14);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    const bob = Math.sin(state.timeSec * 3 + it.x * 0.01) * 3;
+
+    if (it.type === "umbrella") drawUmbrellaIcon(sx, it.y + bob, it.w, it.h);
+    else drawBootsIcon(sx, it.y + bob, it.w, it.h);
+  }
+}
+
+/* ===================== DRAW: PLATFORMS + STEPS + PITBULLS ===================== */
+function drawWoodPlatformRect(sx, y, w, h, accent=false){
+  ctx.globalAlpha = 0.95;
+  ctx.fillStyle = accent ? "#7a4a32" : "#6b3f2a";
+  roundRectPath(sx, y, w, h, 8);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = "#111";
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.arc(sx + 16 + i*(w-32)/2, y + h/2, 2.2, 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPlatform(sh){
+  const sx = screenX(sh.x);
+  if (sx > W + 260 || sx + sh.w < -260) return;
+
+  drawWoodPlatformRect(sx, sh.y, sh.w, sh.h, true);
+
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = "#4b2a1c";
+  roundRectPath(sx + sh.w*0.46, sh.y + sh.h, 16, (groundY + 38) - (sh.y + sh.h), 8);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawSteps(){
+  for (const st of state.steps) {
+    const sx = screenX(st.x);
+    if (sx > W + 260 || sx + st.w < -260) continue;
+    drawWoodPlatformRect(sx, st.y, st.w, st.h, false);
+  }
+}
+
+function drawPitbull(sh){
+  const sx = screenX(sh.x);
+  if (sx > W + 260 || sx + sh.w < -260) return;
+
+  const stunned = nowSec() < sh.stunUntil;
+  const wobble = (nowSec() < sh.bonkUntil) ? Math.sin(nowSec()*30) * 3 : 0;
+
+  const baseX = sx + sh.w*0.62;
+  const baseY = sh.y - 10 + wobble;
+
+  // key fragment above dog (until collected)
+  if (sh.hasKeyPiece) {
+    const bob = Math.sin(state.timeSec*4 + sh.x*0.01) * 3;
+    drawKeyFragmentScreen(baseX + 2, baseY - 54 + bob, 1.0, sh.keyIndex, true);
+  }
+
+  ctx.fillStyle = stunned ? "#6b7280" : "#6b4f3a";
+  roundRectPath(baseX - 34, baseY - 28, 58, 28, 12);
+  ctx.fill();
+
+  ctx.fillStyle = stunned ? "#9ca3af" : "#7c5a42";
+  roundRectPath(baseX + 18, baseY - 44, 32, 30, 10);
+  ctx.fill();
+
+  ctx.fillStyle = stunned ? "#6b7280" : "#5b4331";
+  ctx.beginPath();
+  ctx.moveTo(baseX + 26, baseY - 44);
+  ctx.lineTo(baseX + 30, baseY - 56);
+  ctx.lineTo(baseX + 36, baseY - 44);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(baseX + 38, baseY - 34, 2.2, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle = stunned ? "#9ca3af" : "#8b6a52";
+  roundRectPath(baseX + 32, baseY - 28, 20, 14, 8);
+  ctx.fill();
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(baseX + 48, baseY - 21, 2.2, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle = stunned ? "#6b7280" : "#4f3a2c";
+  roundRectPath(baseX - 26, baseY - 6, 10, 10, 5); ctx.fill();
+  roundRectPath(baseX - 6,  baseY - 6, 10, 10, 5); ctx.fill();
+
+  ctx.fillStyle = stunned ? "#9ca3af" : "#2563eb";
+  roundRectPath(baseX + 6, baseY - 18, 20, 8, 4);
+  ctx.fill();
+  ctx.fillStyle = stunned ? "#9ca3af" : "#fbbf24";
+  roundRectPath(baseX + 20, baseY - 22, 8, 6, 3);
+  ctx.fill();
+
+  if (stunned) {
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "#fbbf24";
+    for (let i = 0; i < 3; i++) {
+      const ax = baseX + 18 + Math.cos(state.timeSec*6 + i*2) * 14;
+      const ay = baseY - 56 + Math.sin(state.timeSec*6 + i*2) * 6;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 2.6, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawShots(){
+  for (const s of state.shots) {
+    const sx = screenX(s.x);
+    if (sx < -100 || sx > W + 100) continue;
+    ctx.globalAlpha = s.a;
+    ctx.fillStyle = "#60a5fa";
+    ctx.beginPath();
+    ctx.arc(sx, s.y, s.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = s.a * 0.35;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(sx - 2, s.y - 2, s.r*0.35, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===================== DRAW: DALMATIAN + HYDRANT ===================== */
+function drawDalmatianAndHydrant(){
+  const d = state.dalmatian;
+  if (!d) return;
+
+  const sx = screenX(d.x);
+  if (sx > W + 260 || sx + d.w < -260) return;
+
+  const baseX = sx;
+  const baseY = d.y;
+
+  // Dalmatian
+  ctx.fillStyle = "#f8fafc";
+  roundRectPath(baseX + 10, baseY - 34, 72, 28, 14);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.20;
+  ctx.fillStyle = "#d1d5db";
+  roundRectPath(baseX + 18, baseY - 32, 56, 10, 10);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = "#e5e7eb";
+  roundRectPath(baseX + 18, baseY - 10, 10, 12, 5); ctx.fill();
+  roundRectPath(baseX + 36, baseY - 10, 10, 12, 5); ctx.fill();
+  roundRectPath(baseX + 58, baseY - 10, 10, 12, 5); ctx.fill();
+
+  ctx.strokeStyle = "#111";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(baseX + 10, baseY - 26);
+  ctx.quadraticCurveTo(baseX + 2, baseY - 36, baseX + 14, baseY - 44);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  ctx.fillStyle = "#f8fafc";
+  roundRectPath(baseX + 78, baseY - 44, 28, 26, 12);
+  ctx.fill();
+
+  ctx.fillStyle = "#f8fafc";
+  roundRectPath(baseX + 94, baseY - 32, 20, 14, 10);
+  ctx.fill();
+
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(baseX + 112, baseY - 25, 3, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.moveTo(baseX + 82, baseY - 44);
+  ctx.lineTo(baseX + 76, baseY - 58);
+  ctx.lineTo(baseX + 92, baseY - 46);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(baseX + 96, baseY - 34, 2.2, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle = "#ef4444";
+  roundRectPath(baseX + 104, baseY - 18, 8, 8, 4);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.75;
+  ctx.fillStyle = "#111";
+  const spots = [
+    [30, -26, 3.2], [44, -20, 3.0], [58, -28, 3.0],
+    [66, -18, 2.6], [26, -18, 2.6]
+  ];
+  for (const s of spots) {
+    ctx.beginPath();
+    ctx.arc(baseX + 10 + s[0], baseY + s[1], s[2], 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Bark bubble during warning
+  if (nowSec() < d.warnUntil && d.warnUntil > 0) {
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "#f8fafc";
+    roundRectPath(baseX + 98, baseY - 78, 52, 26, 10);
+    ctx.fill();
+    ctx.fillStyle = "#111";
+    ctx.font = "900 12px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("WOOF!", baseX + 124, baseY - 60);
+    ctx.globalAlpha = 1;
+  }
+
+  // Hydrant
+  let hx = screenX(d.hydrantX);
+  const hy = d.hydrantY;
+
+  const warning = (nowSec() < d.warnUntil && d.warnUntil > 0);
+  if (warning) hx += Math.sin(nowSec()*28) * 2.2;
+
+  ctx.fillStyle = "#ef4444";
+  roundRectPath(hx, hy - 28, 24, 28, 8);
+  ctx.fill();
+
+  ctx.fillStyle = "#dc2626";
+  roundRectPath(hx - 8, hy - 20, 40, 12, 7);
+  ctx.fill();
+
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(hx + 6, hy - 34, 12, 7, 4);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = "#fff";
+  roundRectPath(hx - 12, hy - 18, 10, 8, 5);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  if (warning) {
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = "#fbbf24";
+    roundRectPath(hx - 22, hy - 54, 18, 20, 8);
+    ctx.fill();
+    ctx.fillStyle = "#111";
+    ctx.font = "900 14px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("!", hx - 13, hy - 39);
+    ctx.globalAlpha = 1;
+  }
+
+  // Visible stream (when ON)
+  if (nowSec() < d.onUntil) {
+    const stream = computeHydrantStreamWorld(d);
+    const startX = screenX(stream.startX);
+    const startY = stream.startY;
+    const midX   = screenX(stream.midX);
+    const midY   = stream.midY;
+    const endX   = screenX(stream.endX);
+    const endY   = stream.endY;
+
+    ctx.globalAlpha = 0.65;
+    ctx.strokeStyle = "#93c5fd";
+    ctx.lineWidth = 6;
+    ctx.lineCap = "round";
+
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(midX, midY, endX, endY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#bfdbfe";
+    for (let i = 0; i < 10; i++) {
+      const t = i / 9;
+      const px = (1-t)*(1-t)*startX + 2*(1-t)*t*midX + t*t*endX;
+      const py = (1-t)*(1-t)*startY + 2*(1-t)*t*midY + t*t*endY;
+      ctx.globalAlpha = 0.65 - t*0.35;
+      ctx.beginPath();
+      ctx.arc(px, py, 3.2 - t*1.2, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "#e0f2fe";
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath();
+      ctx.arc(endX - 10 - i*6, endY - 2 + Math.sin(d.streamPhase*2+i)*3, 5 - i*0.6, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHydrantShots(){
+  for (const s of state.hydrantShots) {
+    const sx = screenX(s.x);
+    if (sx < -140 || sx > W + 140) continue;
+    ctx.globalAlpha = s.a * 0.45;
+    ctx.fillStyle = "#93c5fd";
+    ctx.beginPath();
+    ctx.arc(sx, s.y, s.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 0.12;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(sx - 1.5, s.y - 1.5, s.r*0.35, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===================== DRAW: GOLDEN RETRIEVER ===================== */
+function drawGoldenRetriever(r){
+  const sx = screenX(r.x);
+  if (sx > W + 260 || sx + r.w < -260) return;
+
+  const shaking = nowSec() < r.shakeUntil;
+  const wob = shaking ? Math.sin(state.timeSec * 38 + r.phase) * 6 : Math.sin(state.timeSec*3 + r.phase) * 1.5;
+
+  const x = sx;
+  const y = r.y;
+
+  // body
+  const fur = "#f59e0b";      // golden
+  const furDark = "#b45309";  // darker
+  const cream = "#fde68a";
+
+  ctx.globalAlpha = 0.95;
+
+  // shadow
+  ctx.globalAlpha = 0.22;
+  ctx.fillStyle = "#000";
+  roundRectPath(x + 18, groundY + 30, 78, 12, 10);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = fur;
+  roundRectPath(x + 12 + wob*0.25, y - 34, 78, 30, 16);
+  ctx.fill();
+
+  // fluffy chest
+  ctx.globalAlpha = 0.35;
+  ctx.fillStyle = cream;
+  roundRectPath(x + 20 + wob*0.25, y - 30, 34, 14, 12);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // legs
+  ctx.fillStyle = furDark;
+  roundRectPath(x + 22 + wob*0.25, y - 8, 10, 14, 5); ctx.fill();
+  roundRectPath(x + 42 + wob*0.25, y - 8, 10, 14, 5); ctx.fill();
+  roundRectPath(x + 62 + wob*0.25, y - 8, 10, 14, 5); ctx.fill();
+
+  // head
+  ctx.fillStyle = fur;
+  roundRectPath(x + 84 + wob*0.35, y - 44, 36, 32, 14);
+  ctx.fill();
+
+  // ear
+  ctx.fillStyle = furDark;
+  roundRectPath(x + 88 + wob*0.35, y - 42, 12, 18, 10);
+  ctx.fill();
+
+  // muzzle
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = cream;
+  roundRectPath(x + 104 + wob*0.35, y - 30, 20, 12, 10);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // eye + nose
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(x + 110 + wob*0.35, y - 34, 2.6, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x + 124 + wob*0.35, y - 26, 2.8, 0, Math.PI*2);
+  ctx.fill();
+
+  // tail (wag)
+  ctx.strokeStyle = furDark;
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(x + 12 + wob*0.25, y - 28);
+  ctx.quadraticCurveTo(x - 4, y - 42 + wob*0.4, x + 10, y - 54 + wob*0.4);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // text cue when shaking
+  if (shaking) {
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "900 12px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("SHAKE!", x + 68, y - 58);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawRetrieverSpray(){
+  for (const p of state.retrieverSpray) {
+    const sx = screenX(p.x);
+    if (sx < -140 || sx > W + 140) continue;
+    ctx.globalAlpha = p.a * 0.55;
+    ctx.fillStyle = "#93c5fd";
+    ctx.beginPath();
+    ctx.arc(sx, p.y, p.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 0.12;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(sx - 1.2, p.y - 1.2, p.r*0.35, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===================== EFFECTS ===================== */
+function spawnBonkEffect(x, y, text="BONK!"){
+  state.effects.push({ kind: "bonk", x, y, until: nowSec() + 0.7, text });
+  for (let i = 0; i < 8; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 120 + Math.random()*120;
+    state.effects.push({
+      kind: "star",
+      x, y,
+      vx: Math.cos(a)*sp,
+      vy: Math.sin(a)*sp - 40,
+      until: nowSec() + 0.55
+    });
+  }
+}
+
+function updateEffects(dt){
+  for (const e of state.effects) {
+    if (e.kind === "star") {
+      e.x += e.vx * dt;
+      e.y += e.vy * dt;
+      e.vy += 420 * dt;
+    }
+  }
+  state.effects = state.effects.filter(e => nowSec() < e.until);
+}
+
+function drawEffects(){
+  for (const e of state.effects) {
+    const sx = screenX(e.x);
+    if (sx < -200 || sx > W + 200) continue;
+
+    const tLeft = e.until - nowSec();
+    const alpha = clamp(tLeft / 0.55, 0, 1);
+
+    if (e.kind === "bonk") {
+      ctx.globalAlpha = 0.9 * alpha;
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "900 22px system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText(e.text || "BONK!", sx, e.y);
+      ctx.globalAlpha = 1;
+    } else if (e.kind === "star") {
+      ctx.globalAlpha = 0.9 * alpha;
+      ctx.fillStyle = "#fbbf24";
+      ctx.beginPath();
+      ctx.arc(sx, e.y, 2.4, 0, Math.PI*2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+/* ===================== PLAYER: CAT ===================== */
+function jump(){
+  if (state.mode !== "playing") return;
+  if (state.player.jumpsUsed >= state.player.maxJumps) return;
+  state.player.vy = (state.player.jumpsUsed === 0) ? -980 : -880;
+  state.player.jumpsUsed++;
+}
+
+function damagePlayer(){
+  if (state.mode !== "playing") return;
+  if (state.player.invuln > 0) return;
+
+  state.player.damage++;
+  state.player.invuln = 0.9;
+  setLivesUI();
+
+  if (state.player.damage >= 3) {
+    state.mode = "game_over";
+    state.best = Math.max(state.best, state.score);
+    bestEl.textContent = String(state.best);
+    localStorage.setItem("rainrun_best", String(state.best));
+  }
+}
+
+function drawPawSymbol(cx, cy, scale, active){
+  const padR = 6 * scale;
+  const toeR = 3.0 * scale;
+  const colorActive = "#7c2d12";
+  const colorInactive = "#6b7280";
+
+  ctx.globalAlpha = active ? 0.95 : 0.45;
+  ctx.fillStyle = active ? colorActive : colorInactive;
+
+  ctx.beginPath(); ctx.arc(cx - 7*scale, cy - 6*scale, toeR, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx - 2*scale, cy - 9*scale, toeR, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx + 3*scale, cy - 9*scale, toeR, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx + 8*scale, cy - 6*scale, toeR, 0, Math.PI*2); ctx.fill();
+
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, padR*1.05, padR*0.95, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.globalAlpha = 1;
+}
+
+function drawCat(x, y, w, h, facing){
+  const bodyW = w;
+  const bodyH = h * 0.55;
+  const headW = w * 0.55;
+  const headH = h * 0.50;
+
+  const bodyX = x - bodyW/2;
+  const bodyY = y - bodyH;
+
+  const headX = x - bodyW*0.05 - headW/2 + (facing > 0 ? 6 : -6);
+  const headY = bodyY - headH + 8;
+
+  const hitFlash = state.player.invuln > 0 && (Math.floor(state.player.invuln * 12) % 2 === 0);
+
+  let fur = "#b45309";
+  let furDark = "#7c2d12";
+  let outline = "rgba(0,0,0,0.35)";
+  if (hitFlash) fur = "#fbbf24";
+
+  const sway = Math.sin(state.timeSec * 10) * 6;
+
+  // tail
+  ctx.strokeStyle = furDark;
+  ctx.lineWidth = 10;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  const tx0 = x + (facing > 0 ? -bodyW*0.48 : bodyW*0.48);
+  const ty0 = bodyY + bodyH*0.55;
+  ctx.moveTo(tx0, ty0);
+  ctx.quadraticCurveTo(tx0 + (facing > 0 ? -18 : 18), ty0 - 18, tx0 + (facing > 0 ? -8 : 8) + sway, ty0 - 42);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // body
+  ctx.fillStyle = fur;
+  roundRectPath(bodyX, bodyY, bodyW, bodyH, 18);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = "#fff";
+  roundRectPath(bodyX + bodyW*0.10, bodyY + bodyH*0.22, bodyW*0.40, bodyH*0.18, 12);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // head
+  ctx.fillStyle = fur;
+  roundRectPath(headX, headY, headW, headH, 16);
+  ctx.fill();
+
+  // ears
+  ctx.fillStyle = furDark;
+  ctx.beginPath();
+  ctx.moveTo(headX + headW*0.18, headY + 10);
+  ctx.lineTo(headX + headW*0.32, headY - 10);
+  ctx.lineTo(headX + headW*0.42, headY + 14);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(headX + headW*0.62, headY + 14);
+  ctx.lineTo(headX + headW*0.74, headY - 10);
+  ctx.lineTo(headX + headW*0.86, headY + 10);
+  ctx.closePath();
+  ctx.fill();
+
+  // eyes + nose
+  const eyeY = headY + headH*0.46;
+  const eyeX1 = headX + headW*0.34;
+  const eyeX2 = headX + headW*0.66;
+
+  ctx.fillStyle = "#0b0f18";
+  ctx.beginPath(); ctx.arc(eyeX1, eyeY, 3.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(eyeX2, eyeY, 3.2, 0, Math.PI*2); ctx.fill();
+
+  ctx.fillStyle = "#111";
+  ctx.beginPath();
+  ctx.arc(headX + headW*0.50, headY + headH*0.58, 2.2, 0, Math.PI*2);
+  ctx.fill();
+
+  // mouth
+  ctx.strokeStyle = "#111";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(headX + headW*0.50, headY + headH*0.61);
+  ctx.lineTo(headX + headW*0.50, headY + headH*0.68);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(headX + headW*0.46, headY + headH*0.70, 6, 0.1*Math.PI, 0.55*Math.PI);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(headX + headW*0.54, headY + headH*0.70, 6, 0.45*Math.PI, 0.9*Math.PI);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // whiskers
+  ctx.globalAlpha = 0.7;
+  ctx.strokeStyle = "#0b0f18";
+  for (let i = 0; i < 3; i++) {
+    const wy = headY + headH*0.58 + i*4;
+    ctx.beginPath();
+    ctx.moveTo(headX + headW*0.18, wy);
+    ctx.lineTo(headX + headW*0.02, wy - 2);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(headX + headW*0.82, wy);
+    ctx.lineTo(headX + headW*0.98, wy - 2);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // paws-as-lives
+  const lives = livesRemaining();
+  const pawY = y - 6;
+  const pawX0 = x - 20;
+  const pawGap = 20;
+  for (let i = 0; i < 3; i++) drawPawSymbol(pawX0 + i*pawGap, pawY, 0.85, i < lives);
+
+  // outline
+  ctx.globalAlpha = 0.35;
+  ctx.strokeStyle = outline;
+  roundRectPath(bodyX, bodyY, bodyW, bodyH, 18); ctx.stroke();
+  roundRectPath(headX, headY, headW, headH, 16); ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  return { headX, headY, headW, headH, bodyX, bodyY, bodyW, bodyH };
+}
+
+function drawUmbrellaHeld(cat){
+  const w = 58;
+  const h = 58;
+  const x = cat.headX + cat.headW*0.50 - w/2;
+  const y = cat.headY - 44;
+
+  ctx.fillStyle = "#1d4ed8";
+  ctx.beginPath();
+  ctx.moveTo(x + w*0.10, y + h*0.55);
+  ctx.quadraticCurveTo(x + w*0.50, y + h*0.08, x + w*0.90, y + h*0.55);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.globalAlpha = 0.95;
+  ctx.fillStyle = "#fbbf24";
+  for (let i = 0; i < 3; i++) {
+    const sx = x + w*(0.28 + i*0.18);
+    ctx.beginPath();
+    ctx.moveTo(sx, y + h*0.55);
+    ctx.quadraticCurveTo(sx + w*0.06, y + h*0.30, sx + w*0.12, y + h*0.55);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  const hx = x + w*0.52;
+  const hy0 = y + h*0.55;
+  const hy1 = cat.bodyY + cat.bodyH*0.92;
+
+  ctx.strokeStyle = "#fbbf24";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(hx, hy0);
+  ctx.lineTo(hx, hy1);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(hx + 8, hy1 + 6, 8, Math.PI, Math.PI*2);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
+function drawBootsOnCat(cat){
+  const bootW = 14;
+  const bootH = 14;
+  const y = groundY - 12;
+
+  const x1 = cat.bodyX + cat.bodyW*0.38;
+  const x2 = cat.bodyX + cat.bodyW*0.60;
+
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(x1, y, bootW, bootH, 5); ctx.fill();
+  roundRectPath(x2, y, bootW, bootH, 5); ctx.fill();
+
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = "#111";
+  roundRectPath(x1 + 2, y + 2, bootW - 4, 4, 4); ctx.fill();
+  roundRectPath(x2 + 2, y + 2, bootW - 4, 4, 4); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawPlayer(){
+  const facing = (state.keys.left && !state.keys.right) ? -1 : 1;
+  const x = screenX(state.player.x);
+  const y = state.player.y;
+
+  const cat = drawCat(x, y, state.player.w, state.player.h, facing);
+
+  const umbRem = remainingUmbrella();
+  const booRem = remainingBoots();
+  if (effectVisible(umbRem, state.timeSec)) drawUmbrellaHeld(cat);
+  if (effectVisible(booRem, state.timeSec)) drawBootsOnCat(cat);
+
+  const remaining = state.player.maxJumps - state.player.jumpsUsed;
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = "#e5e7eb";
+  for (let i = 0; i < remaining; i++) {
+    ctx.beginPath();
+    ctx.arc(x - 22 + i*12, y - 64, 3, 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ===================== CAMERA ===================== */
+function updateCamera(){
+  const followPoint = state.player.x - W * 0.40;
+  state.cameraX = clamp(followPoint, levelStartX, levelEndX - W);
+}
+
+/* ===================== ITEMS: COLLECTION ===================== */
+function tryCollectItems(){
+  const pr = playerRectWorld();
+  for (const it of state.items) {
+    if (it.collected) continue;
+    const hit = { x: it.x - 10, y: it.y - 10, w: it.w + 20, h: it.h + 20 };
+    if (rectsOverlap(pr, hit)) {
+      it.collected = true;
+      if (it.type === "umbrella") state.umbrellaUntil = nowSec() + it.duration;
+      else state.bootsUntil = nowSec() + it.duration;
+    }
+  }
+}
+
+/* ===================== PLATFORM COLLISION (LAND ON TOP) ===================== */
+function tryLandOnPlatformRect(platform){
+  if (state.player.vy < 0) return false;
+
+  const pr = playerRectWorld();
+  const prevFeet = state.player.prevY;
+  const prevTop = prevFeet - (state.player.h * 0.65);
+  const prevBottom = prevTop + pr.h;
+  const nowBottom = pr.y + pr.h;
+
+  const top = platform.y;
+  const left = platform.x;
+  const right = platform.x + platform.w;
+
+  const withinX = (pr.x + pr.w > left + 6) && (pr.x < right - 6);
+  const wasAbove = prevBottom <= top + 2;
+  const nowBelow = nowBottom >= top;
+
+  if (withinX && wasAbove && nowBelow) {
+    const hitboxH = pr.h;
+    const hitboxTopToFeet = (state.player.h * 0.65);
+    state.player.y = top - hitboxH + hitboxTopToFeet;
+    state.player.vy = 0;
+    state.player.jumpsUsed = 0;
+    return true;
+  }
+  return false;
+}
+
+function resolvePlatformLanding(){
+  for (const st of state.steps) if (tryLandOnPlatformRect(st)) return;
+  for (const sh of state.shooters) if (tryLandOnPlatformRect(sh)) return;
+}
+
+/* ===================== PITBULL STOMP (STUN 4s + KEY FRAGMENT) ===================== */
+function collectKeyPieceFrom(sh){
+  if (!sh.hasKeyPiece) return;
+  sh.hasKeyPiece = false;
+  state.keyPiecesCollected = clamp(state.keyPiecesCollected + 1, 0, state.totalKeyPieces);
+  setKeyUI();
+
+  const dog = pitbullRectWorld(sh);
+  spawnBonkEffect(dog.x + dog.w/2, dog.y - 22, "KEY FRAGMENT!");
+}
+
+function tryStompPitbull(){
+  if (state.player.vy <= 0) return false;
+
+  const pr = playerRectWorld();
+  for (const sh of state.shooters) {
+    const dog = pitbullRectWorld(sh);
+    const fromAbove = (pr.y + pr.h) <= (dog.y + 10);
+
+    if (fromAbove && rectsOverlap(pr, dog)) {
+      sh.stunUntil = nowSec() + 4.0;
+      sh.bonkUntil = nowSec() + 0.5;
+
+      if (sh.hasKeyPiece) collectKeyPieceFrom(sh);
+      else spawnBonkEffect(dog.x + dog.w/2, dog.y - 8, "BONK!");
+
+      state.player.vy = -520;
+      state.player.jumpsUsed = Math.min(state.player.jumpsUsed, 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ===================== UPDATE: PITBULL SHOOTING ===================== */
+function updateShooters(dt){
+  for (const sh of state.shooters) {
+    if (!shooterInRange(sh)) continue;
+    if (nowSec() < sh.stunUntil) continue;
+
+    if (nowSec() - sh.lastShot >= sh.interval) {
+      sh.lastShot = nowSec();
+      spawnShotFrom(sh);
+    }
+  }
+
+  for (const s of state.shots) {
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+  }
+
+  state.shots = state.shots.filter(s =>
+    s.y < H + 120 &&
+    s.x > levelStartX - 200 &&
+    s.x < levelEndX + 200
+  );
+}
+
+/* ===================== RAIN HAZARD CHECK ===================== */
+function hitByDropsOrShots(pr){
+  // rain
+  if (!hasUmbrella()) {
+    for (const d of state.drops) if (rectsOverlap(pr, d)) return true;
+    for (const s of state.shots) {
+      const hit = { x: s.x - s.r, y: s.y - s.r, w: s.r*2, h: s.r*2 };
+      if (rectsOverlap(pr, hit)) return true;
+    }
+    for (const s of state.hydrantShots) {
+      const hit = { x: s.x - s.r, y: s.y - s.r, w: s.r*2, h: s.r*2 };
+      if (rectsOverlap(pr, hit)) return true;
+    }
+    for (const p of state.retrieverSpray) {
+      const hit = { x: p.x - p.r, y: p.y - p.r, w: p.r*2, h: p.r*2 };
+      if (rectsOverlap(pr, hit)) return true;
+    }
+  }
+  return false;
+}
+
+/* ===================== UPDATE ===================== */
+function update(dt){
+  state.timeSec += dt;
+
+  // door animation can continue in win mode
+  if (state.mode === "win") {
+    state.doorOpen = clamp(state.doorOpen + dt * 1.6, 0, 1);
+    state.winTextPulse += dt;
+    return;
+  }
+
+  if (state.mode !== "playing") return;
+
+  state.player.invuln = Math.max(0, state.player.invuln - dt);
+  state.player.prevY = state.player.y;
+
+  // movement
+  const maxVx = 540;
+  const steer = 18;
+
+  let targetVx = 0;
+  if (state.keys.left)  targetVx = -maxVx;
+  if (state.keys.right) targetVx =  maxVx;
+  if (state.keys.left && state.keys.right) targetVx = 0;
+
+  state.player.vx += (targetVx - state.player.vx) * (1 - Math.exp(-steer * dt));
+  state.player.x += state.player.vx * dt;
+  state.player.x = clamp(state.player.x, state.player.w/2, levelEndX - state.player.w/2);
+
+  // vertical
+  const gravity = 2100;
+  state.player.vy += gravity * dt;
+  state.player.y += state.player.vy * dt;
+
+  // ground
+  if (state.player.y >= groundY) {
+    state.player.y = groundY;
+    state.player.vy = 0;
+    state.player.jumpsUsed = 0;
+  }
+
+  resolvePlatformLanding();
+  updateCamera();
+
+  // spawn rain
+  state.spawnTimer += dt * 1000;
+  while (state.spawnTimer >= state.spawnEvery) {
+    state.spawnTimer -= state.spawnEvery;
+    spawnDrop();
+  }
+
+  for (const d of state.drops) d.y += state.fallSpeed * dt;
+
+  // cleanup + score
+  const before = state.drops.length;
+  state.drops = state.drops.filter(d => d.y < H + 70);
+  const removed = before - state.drops.length;
+  if (removed > 0) {
+    state.score += removed;
+    scoreEl.textContent = String(state.score);
+  }
+
+  tryCollectItems();
+
+  updateShooters(dt);
+  updateHydrant(dt);
+  updateRetrievers(dt);
+  updateEffects(dt);
+  updateSplashes(dt);
+
+  // stomp dogs
+  tryStompPitbull();
+
+  const pr = playerRectWorld();
+
+  // hazards: water types (umbrella blocks) + puddles (boots blocks)
+  if (hitByDropsOrShots(pr)) damagePlayer();
+
+  if (!hasBoots()) {
+    for (const p of state.puddles) {
+      if (rectsOverlap(pr, p)) { damagePlayer(); break; }
+    }
+  }
+
+  // door unlock + WIN
+  const door = doorWorldRect();
+  if (rectsOverlap(pr, door)) {
+    if (shopUnlocked()) {
+      // win!
+      state.mode = "win";
+      state.doorOpen = 0; // animate from closed
+      state.winTextPulse = 0;
+
+      state.coins++;
+      coinsEl.textContent = String(state.coins);
+      localStorage.setItem("rainrun_coins", String(state.coins));
+
+      state.best = Math.max(state.best, state.score);
+      bestEl.textContent = String(state.best);
+      localStorage.setItem("rainrun_best", String(state.best));
+    } else {
+      // gentle hint bounce effect
+      if (state.player.vx > 0) state.player.x -= 6;
+    }
+  }
+}
+
+/* ===================== HUD (powerups + progress) ===================== */
+function drawPowerupTimers(){
+  const umbRem = remainingUmbrella();
+  const booRem = remainingBoots();
+
+  let x = 12;
+  const y = 14;
+
+  if (effectVisible(umbRem, state.timeSec)) {
+    drawUmbrellaIcon(x, y, 22, 28);
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = "#e5e7eb";
+    ctx.font = "12px system-ui";
+    ctx.textAlign = "left";
+    ctx.fillText(umbRem.toFixed(1) + "s", x + 28, y + 19);
+    ctx.globalAlpha = 1;
+    x += 88;
+  }
+
+  if (effectVisible(booRem, state.timeSec)) {
+    drawBootsIcon(x, y, 22, 28);
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = "#e5e7eb";
+    ctx.font = "12px system-ui";
+    ctx.textAlign = "left";
+    ctx.fillText(booRem.toFixed(1) + "s", x + 28, y + 19);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawProgressBar(){
+  const progress = clamp(state.player.x / shop.x, 0, 1);
+
+  ctx.globalAlpha = 0.50;
+  ctx.fillStyle = "#000";
+  roundRectPath(12, 48, 240, 12, 8);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.90;
+  ctx.fillStyle = "#fbbf24";
+  roundRectPath(12, 48, 240 * progress, 12, 8);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = "#e5e7eb";
+  ctx.font = "12px system-ui";
+  ctx.textAlign = "left";
+
+  if (!shopUnlocked()) {
+    ctx.fillText("Collect all key fragments!", 12, 76);
+  } else {
+    ctx.fillText("Door unlocked — reach the shop!", 12, 76);
+  }
+
+  ctx.globalAlpha = 1;
+}
+
+/* ===================== DRAW: WIN OVERLAY ===================== */
+function drawWinOverlay(){
+  if (state.mode !== "win") return;
+
+  // keep door opening visually even after win; also show overlay
+  ctx.globalAlpha = 0.62;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0,0,W,H);
+  ctx.globalAlpha = 1;
+
+  const pulse = 1 + Math.sin(state.winTextPulse * 4) * 0.03;
+
+  ctx.save();
+  ctx.translate(W/2, H/2 - 40);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = "#fbbf24";
+  ctx.font = "900 52px system-ui";
+  ctx.textAlign = "center";
+  ctx.fillText("Congratulations!", 0, 0);
+  ctx.fillStyle = "#e5e7eb";
+  ctx.font = "900 42px system-ui";
+  ctx.fillText("You win!", 0, 50);
+  ctx.restore();
+
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = "#e5e7eb";
+  ctx.font = "16px system-ui";
+  ctx.textAlign = "center";
+  ctx.fillText("Press Restart or Space to play again", W/2, H/2 + 60);
+  ctx.globalAlpha = 1;
+}
+
+/* ===================== DRAW: GAME OVER OVERLAY ===================== */
+function drawGameOverOverlay(){
+  if (state.mode !== "game_over") return;
+  ctx.fillStyle = "rgba(0,0,0,0.62)";
+  ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.font = "900 44px system-ui";
+  ctx.fillText("Game Over", W/2, H/2 - 16);
+
+  ctx.font = "16px system-ui";
+  ctx.globalAlpha = 0.85;
+  ctx.fillText("Press Restart or Space", W/2, H/2 + 18);
+  ctx.globalAlpha = 1;
+}
+
+/* ===================== DRAW ===================== */
+function draw(){
+  drawSky();
+  drawClouds(state.timeSec);
+  drawGround();
+
+  drawSteps();
+  for (const sh of state.shooters) drawPlatform(sh);
+
+  // golden retrievers (ground hazard)
+  for (const r of state.retrievers) drawGoldenRetriever(r);
+
+  // pitbulls on platforms
+  for (const sh of state.shooters) drawPitbull(sh);
+
+  drawSplashes();
+  drawDalmatianAndHydrant();
+
+  drawShop();
+  drawPuddles();
+  drawItems();
+  drawPlayer();
+
+  // rain
+  ctx.fillStyle = "#60a5fa";
+  for (const d of state.drops) {
+    const dx = screenX(d.x);
+    if (dx < -80 || dx > W + 80) continue;
+    ctx.globalAlpha = d.a;
+    drawRaindropScreen(dx, d);
+  }
+  ctx.globalAlpha = 1;
+
+  drawShots();
+  drawHydrantShots();
+  drawRetrieverSpray();
+
+  drawEffects();
+  drawPowerupTimers();
+  drawProgressBar();
+  drawKeyHUD();
+
+  drawGameOverOverlay();
+  drawWinOverlay();
+}
+
+/* ===================== LOOP ===================== */
+function loop(t){
+  if (!state.lastTime) state.lastTime = t;
+  const dt = Math.min(0.033, (t - state.lastTime) / 1000);
+  state.lastTime = t;
+
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ===================== INPUT ===================== */
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+
+  if (e.key === "ArrowLeft" || k === "a") state.keys.left = true;
+  if (e.key === "ArrowRight" || k === "d") state.keys.right = true;
+
+  if (e.key === "ArrowUp" || k === "w" || e.key === " ") {
+    e.preventDefault();
+    if (state.mode === "game_over" || state.mode === "win") fullRestart();
+    else jump();
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  const k = e.key.toLowerCase();
+  if (e.key === "ArrowLeft" || k === "a") state.keys.left = false;
+  if (e.key === "ArrowRight" || k === "d") state.keys.right = false;
+});
+
+restartBtn.addEventListener("click", fullRestart);
+
+/* ===================== BOOTSTRAP ===================== */
+resetRound();
+</script>
+</body>
+</html>
+index.html
+Displaying index.html.
